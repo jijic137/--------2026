@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+*.so
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Output directories
+ckpt/
+logs/
+tf_events/
+output/
+
+# Data (demo / sample data only; competition server provides its own)
+data/
+*.parquet
+
+# Schema generated files (server provides its own)
+schema.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project-specific
+.claude/
+run_demo.sh
+run_demo.bat
