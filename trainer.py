@@ -6,6 +6,7 @@ uses pointwise BCE / Focal loss and evaluates Binary AUC + binary logloss.
 
 import os
 import glob
+import math
 import shutil
 import logging
 from typing import Any, Dict, Optional, Tuple
@@ -58,6 +59,9 @@ class PCVRHyFormerRankingTrainer:
         ns_groups_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
         train_config: Optional[Dict[str, Any]] = None,
+        grad_clip_norm: float = 1.0,
+        use_amp: bool = False,
+        warmup_epochs: int = 0,
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -107,10 +111,36 @@ class PCVRHyFormerRankingTrainer:
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
+        self.grad_clip_norm: float = grad_clip_norm
+        self.use_amp: bool = use_amp
+        self.warmup_epochs: int = warmup_epochs
+
+        # AMP scaler (only created when use_amp=True and CUDA is available).
+        self.scaler: Optional[torch.cuda.amp.GradScaler] = None
+        if use_amp and torch.cuda.is_available():
+            self.scaler = torch.cuda.amp.GradScaler()
+            logging.info("AMP enabled: using GradScaler + autocast")
+
+        # LR scheduler: linear warmup + cosine decay for the dense optimizer.
+        self.lr_scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None
+        if warmup_epochs > 0:
+            steps_per_epoch = len(train_loader)
+            total_steps = num_epochs * steps_per_epoch
+            warmup_steps = warmup_epochs * steps_per_epoch
+            def lr_lambda(step: int) -> float:
+                if step < warmup_steps:
+                    return step / max(1, warmup_steps)
+                progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+                return 0.5 * (1.0 + math.cos(math.pi * progress))
+            self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+                self.dense_optimizer, lr_lambda)
+            logging.info(f"LR scheduler: {warmup_epochs} epoch warmup + cosine decay "
+                         f"({warmup_steps} warmup steps / {total_steps} total steps)")
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
-                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}, "
+                     f"grad_clip_norm={grad_clip_norm}")
 
     def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
         """Build a checkpoint sub-directory name such as
@@ -335,6 +365,9 @@ class PCVRHyFormerRankingTrainer:
                 loss_sum += loss
                 grad_norm_sum += grad_norm
 
+                if self.lr_scheduler is not None:
+                    self.lr_scheduler.step()
+
                 if self.writer:
                     self.writer.add_scalar('Loss/train', loss, total_step)
                     self.writer.add_scalar('GradNorm/train', grad_norm, total_step)
@@ -379,10 +412,15 @@ class PCVRHyFormerRankingTrainer:
                 self.writer.add_scalar('LR/sparse', sparse_lr, epoch)
                 self._log_param_stats(epoch)
 
-            # Dump out-of-bound statistics after the first epoch
-            if epoch == 1 and hasattr(self.train_loader.dataset, 'dump_oob_stats'):
+            # Dump out-of-bound statistics after the first epoch and after reinit epochs
+            _should_dump_oob = (epoch == 1 or (
+                epoch >= self.reinit_sparse_after_epoch and self.sparse_optimizer is not None
+                and self.reinit_cardinality_threshold > 0
+            ))
+            if _should_dump_oob and hasattr(self.train_loader.dataset, 'dump_oob_stats'):
+                suffix = f"_epoch{epoch}" if epoch > 1 else ""
                 self.train_loader.dataset.dump_oob_stats(
-                    os.path.join(self.save_dir, 'oob_stats.txt'))
+                    os.path.join(self.save_dir, f'oob_stats{suffix}.txt'))
 
             val_auc, val_logloss = self.evaluate(epoch=epoch)
             self.model.train()
@@ -461,24 +499,50 @@ class PCVRHyFormerRankingTrainer:
         if self.sparse_optimizer is not None:
             self.sparse_optimizer.zero_grad()
 
-        model_input = self._make_model_input(device_batch)
-        logits = self.model(model_input)  # (B, 1)
-        logits = logits.squeeze(-1)  # (B,)
+        use_amp = self.scaler is not None
+        with torch.cuda.amp.autocast(enabled=use_amp):
+            model_input = self._make_model_input(device_batch)
+            logits = self.model(model_input)  # (B, 1)
+            logits = logits.squeeze(-1)  # (B,)
 
-        if self.loss_type == 'focal':
-            loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+            if self.loss_type == 'focal':
+                loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+            else:
+                loss = F.binary_cross_entropy_with_logits(logits, label)
+
+        # Skip batch if loss is NaN/inf (NaN gradients would corrupt parameters).
+        if torch.isnan(loss) or torch.isinf(loss):
+            logging.warning(f"[_train_step] Loss is {loss.item()}, skipping batch")
+            return 0.0, 0.0
+
+        if use_amp:
+            self.scaler.scale(loss).backward()
+            self.scaler.unscale_(self.dense_optimizer)
+            if self.sparse_optimizer is not None:
+                self.scaler.unscale_(self.sparse_optimizer)
+            total_norm = torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), max_norm=self.grad_clip_norm, foreach=False)
+            # GradScaler.step() internally skips the update when gradients
+            # contain inf/NaN, so the parameters stay intact.
+            self.scaler.step(self.dense_optimizer)
+            if self.sparse_optimizer is not None:
+                self.scaler.step(self.sparse_optimizer)
+            self.scaler.update()
+            grad_norm = float(total_norm.item()) if isinstance(total_norm, torch.Tensor) else float(total_norm)
         else:
-            loss = F.binary_cross_entropy_with_logits(logits, label)
-        loss.backward()
-
-        # Compute total gradient norm before clipping
-        total_norm = torch.nn.utils.clip_grad_norm_(
-            self.model.parameters(), max_norm=1.0, foreach=False)
-        grad_norm = float(total_norm.item()) if isinstance(total_norm, torch.Tensor) else float(total_norm)
-
-        self.dense_optimizer.step()
-        if self.sparse_optimizer is not None:
-            self.sparse_optimizer.step()
+            loss.backward()
+            total_norm = torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), max_norm=self.grad_clip_norm, foreach=False)
+            grad_norm = float(total_norm.item()) if isinstance(total_norm, torch.Tensor) else float(total_norm)
+            if np.isnan(grad_norm) or np.isinf(grad_norm):
+                logging.warning(f"[_train_step] grad_norm is {grad_norm}, skipping step")
+                self.dense_optimizer.zero_grad()
+                if self.sparse_optimizer is not None:
+                    self.sparse_optimizer.zero_grad()
+                return loss.item(), 0.0
+            self.dense_optimizer.step()
+            if self.sparse_optimizer is not None:
+                self.sparse_optimizer.step()
 
         return loss.item(), grad_norm
 

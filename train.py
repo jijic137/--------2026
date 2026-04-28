@@ -84,8 +84,13 @@ def parse_args() -> argparse.Namespace:
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
     parser.add_argument('--seq_max_lens', type=str,
-                        default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
+                        default='seq_a:512,seq_b:512,seq_c:512,seq_d:1024',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
+    parser.add_argument('--log_dense', action='store_true', default=True,
+                        help='Apply log1p transform to user_dense features (default on). '
+                             'Compresses extreme value ranges for statistical features.')
+    parser.add_argument('--no_log_dense', dest='log_dense', action='store_false',
+                        help='Disable log1p transform on user_dense features')
 
     # Model hyperparameters.
     parser.add_argument('--d_model', type=int, default=64,
@@ -145,6 +150,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--focal_gamma', type=float, default=2.0,
                         help='Focal Loss focusing parameter gamma '
                              '(effective only when --loss_type=focal)')
+
+    # Gradient clipping.
+    parser.add_argument('--grad_clip_norm', type=float, default=1.0,
+                        help='Max gradient norm for clipping')
+
+    # AMP (Automatic Mixed Precision).
+    parser.add_argument('--use_amp', action='store_true', default=False,
+                        help='Enable automatic mixed precision (FP16) training')
+
+    # LR scheduler.
+    parser.add_argument('--warmup_epochs', type=int, default=0,
+                        help='Number of linear warmup epochs for the dense optimizer '
+                             '(0 = no warmup). Cosine decay follows warmup.')
 
     # Sparse optimizer.
     parser.add_argument('--sparse_lr', type=float, default=0.05,
@@ -251,6 +269,7 @@ def main() -> None:
         buffer_batches=args.buffer_batches,
         seed=args.seed,
         seq_max_lens=seq_max_lens,
+        log_dense=args.log_dense,
     )
 
     # ---- NS groups ----
@@ -352,6 +371,9 @@ def main() -> None:
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
         train_config=vars(args),
+        grad_clip_norm=args.grad_clip_norm,
+        use_amp=args.use_amp,
+        warmup_epochs=args.warmup_epochs,
     )
 
     trainer.train()
