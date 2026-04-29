@@ -206,6 +206,11 @@ def parse_args() -> argparse.Namespace:
                              'extra dropout(rate*2) during training to reduce overfitting. '
                              'Features at or below this threshold are treated as side-info '
                              'and receive no extra dropout.')
+    parser.add_argument('--hash_size', type=int, default=10000,
+                        help='Hash table size for features skipped by emb_skip_threshold. '
+                             'Skipped features share a single hash embedding of this size '
+                             'instead of receiving zero vectors. '
+                             '0 = use zero vectors (old behavior).')
 
     _default_ns_groups = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), 'config', 'ns_groups.json')
@@ -332,6 +337,7 @@ def main() -> None:
         "rope_base": args.rope_base,
         "emb_skip_threshold": args.emb_skip_threshold,
         "seq_id_threshold": args.seq_id_threshold,
+        "hash_size": args.hash_size,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,

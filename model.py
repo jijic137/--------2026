@@ -93,6 +93,33 @@ def apply_rope_to_tensor(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Hash helper for ultra-high-cardinality features
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _hash_values(
+    ids: torch.Tensor,
+    hash_size: int,
+    salt: int = 0x9E3779B9,
+) -> torch.Tensor:
+    """Map integer feature IDs into ``[0, hash_size)`` via multiplicative hash.
+
+    Args:
+        ids: (...,) int64 tensor.  0 is reserved for padding and maps to 0.
+        hash_size: number of hash buckets (typically 10000--100000).
+        salt: multiplicative constant (Knuth's golden-ratio prime).
+
+    Returns:
+        Tensor of same shape as *ids* with values in ``[0, hash_size)``.
+    """
+    # Map non-zero IDs via Knuth multiplicative hash; keep 0 → 0.
+    nonzero = ids != 0
+    hashed = torch.zeros_like(ids)
+    hashed[nonzero] = (ids[nonzero] * salt) % (hash_size - 1) + 1
+    return hashed
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # HyFormer Basic Components
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -995,12 +1022,14 @@ class GroupNSTokenizer(nn.Module):
 
     def __init__(self, feature_specs: List[Tuple[int, int, int]],
                  groups: List[List[int]], emb_dim: int, d_model: int,
-                 emb_skip_threshold: int = 0) -> None:
+                 emb_skip_threshold: int = 0,
+                 hash_emb: Optional[nn.Embedding] = None) -> None:
         super().__init__()
         self.feature_specs = feature_specs
         self.groups = groups
         self.emb_dim = emb_dim
         self.emb_skip_threshold = emb_skip_threshold
+        self.hash_emb = hash_emb
 
         # One embedding table per fid (None if skipped by emb_skip_threshold
         # or if vocab_size <= 0 / no vocab info).
@@ -1047,8 +1076,19 @@ class GroupNSTokenizer(nn.Module):
                 vs, offset, length = self.feature_specs[fid_idx]
                 emb_real_idx = self._emb_index[fid_idx]
                 if emb_real_idx == -1:
-                    # Filtered high-cardinality feature: output zero vector
-                    fid_emb = int_feats.new_zeros(int_feats.shape[0], self.emb_dim)
+                    # Filtered high-cardinality feature: hash to shared embedding
+                    if self.hash_emb is not None:
+                        vals = int_feats[:, offset:offset + length].long()  # (B, length)
+                        hashed = _hash_values(vals, self.hash_emb.num_embeddings)
+                        if length == 1:
+                            fid_emb = self.hash_emb(hashed[:, 0])  # (B, emb_dim)
+                        else:
+                            emb_all = self.hash_emb(hashed)  # (B, length, emb_dim)
+                            mask = (vals != 0).float().unsqueeze(-1)
+                            count = mask.sum(dim=1).clamp(min=1)
+                            fid_emb = (emb_all * mask).sum(dim=1) / count  # (B, emb_dim)
+                    else:
+                        fid_emb = int_feats.new_zeros(int_feats.shape[0], self.emb_dim)
                 else:
                     emb_layer = self.embs[emb_real_idx]
                     if length == 1:
@@ -1083,6 +1123,7 @@ class RankMixerNSTokenizer(nn.Module):
         d_model: int,
         num_ns_tokens: int,
         emb_skip_threshold: int = 0,
+        hash_emb: Optional[nn.Embedding] = None,
     ) -> None:
         """Initializes RankMixerNSTokenizer.
 
@@ -1100,6 +1141,7 @@ class RankMixerNSTokenizer(nn.Module):
         self.emb_dim = emb_dim
         self.num_ns_tokens = num_ns_tokens
         self.emb_skip_threshold = emb_skip_threshold
+        self.hash_emb = hash_emb
 
         # One embedding table per fid (None if skipped by emb_skip_threshold
         # or if vocab_size <= 0 / no vocab info).
@@ -1161,7 +1203,19 @@ class RankMixerNSTokenizer(nn.Module):
                 vs, offset, length = self.feature_specs[fid_idx]
                 emb_real_idx = self._emb_index[fid_idx]
                 if emb_real_idx == -1:
-                    fid_emb = int_feats.new_zeros(int_feats.shape[0], self.emb_dim)
+                    # Filtered high-cardinality feature: hash to shared embedding
+                    if self.hash_emb is not None:
+                        vals = int_feats[:, offset:offset + length].long()
+                        hashed = _hash_values(vals, self.hash_emb.num_embeddings)
+                        if length == 1:
+                            fid_emb = self.hash_emb(hashed[:, 0])
+                        else:
+                            emb_all = self.hash_emb(hashed)
+                            mask = (vals != 0).float().unsqueeze(-1)
+                            count = mask.sum(dim=1).clamp(min=1)
+                            fid_emb = (emb_all * mask).sum(dim=1) / count
+                    else:
+                        fid_emb = int_feats.new_zeros(int_feats.shape[0], self.emb_dim)
                 else:
                     emb_layer = self.embs[emb_real_idx]
                     if length == 1:
@@ -1229,6 +1283,7 @@ class PCVRHyFormer(nn.Module):
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
+        hash_size: int = 10000,
     ) -> None:
         super().__init__()
 
@@ -1243,7 +1298,14 @@ class PCVRHyFormer(nn.Module):
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
+        self.hash_size = hash_size
         self.ns_tokenizer_type = ns_tokenizer_type
+
+        # ================== Shared Hash Embedding (for skipped features) ==================
+        if hash_size > 0:
+            self.hash_emb = nn.Embedding(hash_size, emb_dim, padding_idx=0)
+        else:
+            self.hash_emb = None
 
         # ================== NS Tokens Construction ==================
 
@@ -1255,6 +1317,7 @@ class PCVRHyFormer(nn.Module):
                 emb_dim=emb_dim,
                 d_model=d_model,
                 emb_skip_threshold=emb_skip_threshold,
+                hash_emb=self.hash_emb,
             )
             num_user_ns = len(user_ns_groups)
 
@@ -1264,6 +1327,7 @@ class PCVRHyFormer(nn.Module):
                 emb_dim=emb_dim,
                 d_model=d_model,
                 emb_skip_threshold=emb_skip_threshold,
+                hash_emb=self.hash_emb,
             )
             num_item_ns = len(item_ns_groups)
         elif ns_tokenizer_type == 'rankmixer':
@@ -1280,6 +1344,7 @@ class PCVRHyFormer(nn.Module):
                 d_model=d_model,
                 num_ns_tokens=user_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
+                hash_emb=self.hash_emb,
             )
             num_user_ns = user_ns_tokens
 
@@ -1290,6 +1355,7 @@ class PCVRHyFormer(nn.Module):
                 d_model=d_model,
                 num_ns_tokens=item_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
+                hash_emb=self.hash_emb,
             )
             num_item_ns = item_ns_tokens
         else:
@@ -1463,6 +1529,10 @@ class PCVRHyFormer(nn.Module):
                 nn.init.xavier_normal_(emb.weight.data)
                 emb.weight.data[0, :] = 0
 
+        if self.hash_emb is not None:
+            nn.init.xavier_normal_(self.hash_emb.weight.data)
+            self.hash_emb.weight.data[0, :] = 0
+
         if self.num_time_buckets > 0:
             nn.init.xavier_normal_(self.time_embedding.weight.data)
             self.time_embedding.weight.data[0, :] = 0
@@ -1520,8 +1590,10 @@ class PCVRHyFormer(nn.Module):
                 else:
                     skip_count += 1
 
-        # time_embedding is always preserved
+        # time_embedding and hash_emb are always preserved
         if self.num_time_buckets > 0:
+            skip_count += 1
+        if self.hash_emb is not None:
             skip_count += 1
 
         logging.info(f"Re-initialized {reinit_count} high-cardinality Embeddings "
@@ -1556,8 +1628,14 @@ class PCVRHyFormer(nn.Module):
         for i in range(S):
             real_idx = emb_index[i] if i < len(emb_index) else -1
             if real_idx == -1:
-                # Feature skipped by emb_skip_threshold: output zero vector
-                emb_list.append(seq.new_zeros(B, L, self.emb_dim, dtype=torch.float))
+                # Feature skipped by emb_skip_threshold: hash to shared embedding
+                if self.hash_emb is not None:
+                    vals = seq[:, i, :].long()
+                    hashed = _hash_values(vals, self.hash_emb.num_embeddings)
+                    e = self.hash_emb(hashed)  # (B, L, emb_dim)
+                else:
+                    e = seq.new_zeros(B, L, self.emb_dim, dtype=torch.float)
+                emb_list.append(e)
             else:
                 emb = sideinfo_embs[real_idx]
                 e = emb(seq[:, i, :])  # (B, L, emb_dim)

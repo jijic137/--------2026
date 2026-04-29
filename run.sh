@@ -112,6 +112,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     `# ====== Embedding 控制 ======` \
     --emb_skip_threshold 1500000 \
     --seq_id_threshold 50000 \
+    --hash_size 10000 \
     `# ====== NS Tokenizer ======` \
     --ns_tokenizer_type rankmixer \
     --user_ns_tokens 5 \
