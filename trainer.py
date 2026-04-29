@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 from sklearn.metrics import roc_auc_score
 
-from utils import sigmoid_focal_loss, EarlyStopping
+from utils import sigmoid_focal_loss, asymmetric_focal_loss, EarlyStopping
 from model import ModelInput
 
 
@@ -49,6 +49,10 @@ class PCVRHyFormerRankingTrainer:
         loss_type: str = 'bce',
         focal_alpha: float = 0.1,
         focal_gamma: float = 2.0,
+        label_smoothing: float = 0.0,
+        asl_gamma_pos: float = 1.0,
+        asl_gamma_neg: float = 4.0,
+        asl_threshold: float = 0.05,
         sparse_lr: float = 0.05,
         sparse_weight_decay: float = 0.0,
         reinit_sparse_after_epoch: int = 1,
@@ -104,6 +108,10 @@ class PCVRHyFormerRankingTrainer:
         self.loss_type: str = loss_type
         self.focal_alpha: float = focal_alpha
         self.focal_gamma: float = focal_gamma
+        self.label_smoothing: float = label_smoothing
+        self.asl_gamma_pos: float = asl_gamma_pos
+        self.asl_gamma_neg: float = asl_gamma_neg
+        self.asl_threshold: float = asl_threshold
         self.reinit_sparse_after_epoch: int = reinit_sparse_after_epoch
         self.reinit_cardinality_threshold: int = reinit_cardinality_threshold
         self.sparse_lr: float = sparse_lr
@@ -139,6 +147,9 @@ class PCVRHyFormerRankingTrainer:
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
+                     f"label_smoothing={label_smoothing}, "
+                     f"asl_gamma_pos={asl_gamma_pos}, asl_gamma_neg={asl_gamma_neg}, "
+                     f"asl_threshold={asl_threshold}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}, "
                      f"grad_clip_norm={grad_clip_norm}")
 
@@ -506,9 +517,24 @@ class PCVRHyFormerRankingTrainer:
             logits = logits.squeeze(-1)  # (B,)
 
             if self.loss_type == 'focal':
-                loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+                loss = sigmoid_focal_loss(
+                    logits, label,
+                    alpha=self.focal_alpha, gamma=self.focal_gamma,
+                    label_smoothing=self.label_smoothing,
+                )
+            elif self.loss_type == 'asl':
+                loss = asymmetric_focal_loss(
+                    logits, label,
+                    gamma_pos=self.asl_gamma_pos,
+                    gamma_neg=self.asl_gamma_neg,
+                    threshold=self.asl_threshold,
+                )
             else:
-                loss = F.binary_cross_entropy_with_logits(logits, label)
+                if self.label_smoothing > 0:
+                    label_smooth = label * (1 - self.label_smoothing) + 0.5 * self.label_smoothing
+                    loss = F.binary_cross_entropy_with_logits(logits, label_smooth)
+                else:
+                    loss = F.binary_cross_entropy_with_logits(logits, label)
 
         # Skip batch if loss is NaN/inf (NaN gradients would corrupt parameters).
         if torch.isnan(loss) or torch.isinf(loss):

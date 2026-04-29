@@ -142,14 +142,27 @@ def parse_args() -> argparse.Namespace:
                         help='RoPE base frequency (default 10000)')
 
     # Loss function.
-    parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
-                        help='Loss type: bce = BCEWithLogits, focal = Focal Loss')
+    parser.add_argument('--loss_type', type=str, default='bce',
+                        choices=['bce', 'focal', 'asl'],
+                        help='Loss type: bce = BCEWithLogits, focal = Focal Loss, '
+                             'asl = Asymmetric Focal Loss')
     parser.add_argument('--focal_alpha', type=float, default=0.1,
                         help='Focal Loss positive-class weight alpha '
                              '(effective only when --loss_type=focal)')
     parser.add_argument('--focal_gamma', type=float, default=2.0,
                         help='Focal Loss focusing parameter gamma '
                              '(effective only when --loss_type=focal)')
+    parser.add_argument('--label_smoothing', type=float, default=0.0,
+                        help='Label smoothing factor for BCE/Focal Loss. '
+                             '0.0 = disabled, 0.1 = targets softened to [0.05, 0.95] '
+                             '(ignored when --loss_type=asl)')
+    parser.add_argument('--asl_gamma_pos', type=float, default=1.0,
+                        help='ASL positive-class focusing gamma (effective only when --loss_type=asl)')
+    parser.add_argument('--asl_gamma_neg', type=float, default=4.0,
+                        help='ASL negative-class focusing gamma (effective only when --loss_type=asl)')
+    parser.add_argument('--asl_threshold', type=float, default=0.05,
+                        help='ASL negative hard-threshold; predictions below this '
+                             'are excluded from loss (effective only when --loss_type=asl)')
 
     # Gradient clipping.
     parser.add_argument('--grad_clip_norm', type=float, default=1.0,
@@ -361,6 +374,10 @@ def main() -> None:
         loss_type=args.loss_type,
         focal_alpha=args.focal_alpha,
         focal_gamma=args.focal_gamma,
+        label_smoothing=args.label_smoothing,
+        asl_gamma_pos=args.asl_gamma_pos,
+        asl_gamma_neg=args.asl_gamma_neg,
+        asl_threshold=args.asl_threshold,
         sparse_lr=args.sparse_lr,
         sparse_weight_decay=args.sparse_weight_decay,
         reinit_sparse_after_epoch=args.reinit_sparse_after_epoch,

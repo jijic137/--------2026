@@ -40,6 +40,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --loss_type focal \
     --focal_alpha 0.12 \
     --focal_gamma 2.0 \
+    --label_smoothing 0.0 \
     `# ====== 梯度 ======` \
     --grad_clip_norm 5.0 \
     `# ====== LR 调度 ======` \
@@ -70,7 +71,15 @@ python3 -u "${SCRIPT_DIR}/train.py" \
 # --use_amp                           # FP16 混合精度
 # --rank_mixer_mode ffn_only          # RankMixer 仅 FFN, 无 token mixing
 # --rank_mixer_mode none              # 关闭 RankMixer
-# --loss_type focal                   # 使用 Focal Loss (替代 BCE)
+# ---- 损失函数选择 ----
+# --loss_type bce                     # BCE 损失
+# --loss_type focal                   # Focal Loss (当前)
+# --loss_type asl                     # Asymmetric Focal Loss
+# --label_smoothing 0.1               # 标签平滑 (bce/focal 可用, asl 忽略)
+# --asl_gamma_pos 1.0                 # ASL 正样本 gamma (仅 asl)
+# --asl_gamma_neg 4.0                 # ASL 负样本 gamma (仅 asl)
+# --asl_threshold 0.05                # ASL 难负例阈值 (仅 asl)
+# ---- 编码器 / Tokenizer / 其他 ----
 # --ns_tokenizer_type group           # GroupNSTokenizer, 需配合 --ns_groups_json
 # --no_log_dense                      # 关闭 user_dense 的 log1p 变换
 # --no_time_buckets                   # 关闭时间分桶

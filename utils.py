@@ -263,6 +263,7 @@ def sigmoid_focal_loss(
     alpha: float = 0.1,
     gamma: float = 2.0,
     reduction: str = 'mean',
+    label_smoothing: float = 0.0,
 ) -> torch.Tensor:
     """Focal Loss: FL(p_t) = -alpha_t * (1 - p_t)^gamma * log(p_t)
 
@@ -274,7 +275,10 @@ def sigmoid_focal_loss(
         gamma: focusing parameter. gamma=0 degenerates to standard BCE;
             gamma=2 is the standard value.
         reduction: 'mean' | 'sum' | 'none'.
+        label_smoothing: if > 0, soften targets to [smooth/2, 1-smooth/2].
     """
+    if label_smoothing > 0:
+        targets = targets * (1 - label_smoothing) + 0.5 * label_smoothing
     p = torch.sigmoid(logits)
     bce_loss = F.binary_cross_entropy_with_logits(logits, targets, reduction='none')
     p_t = p * targets + (1 - p) * (1 - targets)
@@ -286,3 +290,59 @@ def sigmoid_focal_loss(
     elif reduction == 'sum':
         return loss.sum()
     return loss
+
+
+def asymmetric_focal_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    gamma_pos: float = 1.0,
+    gamma_neg: float = 4.0,
+    threshold: float = 0.05,
+    reduction: str = 'mean',
+) -> torch.Tensor:
+    """Asymmetric Focal Loss (ASL).
+
+    Decouples focusing levels for positive and negative samples:
+      - Positive: - (1-p)^gamma_pos * log(p)
+      - Negative: - p^gamma_neg * log(1-p),  skip if p < threshold
+
+    Args:
+        logits: (N,) raw logits.
+        targets: (N,) binary labels {0, 1}.
+        gamma_pos: focusing for positive samples (default 1.0).
+        gamma_neg: focusing for negative samples (default 4.0).
+        threshold: hard-threshold for negative samples; predictions below
+            this value are excluded from loss (default 0.05).
+        reduction: 'mean' | 'sum'.
+    """
+    p = torch.sigmoid(logits)
+    eps = 1e-8
+
+    pos_mask = targets == 1
+    neg_mask = targets == 0
+
+    # Positive loss
+    if pos_mask.any():
+        p_pos = p[pos_mask]
+        pos_loss = -((1 - p_pos) ** gamma_pos) * torch.log(p_pos + eps)
+    else:
+        pos_loss = torch.zeros(0, device=logits.device, dtype=logits.dtype)
+
+    # Negative loss with hard thresholding
+    if neg_mask.any():
+        p_neg = p[neg_mask]
+        hard_mask = p_neg >= threshold
+        if hard_mask.any():
+            p_hard = p_neg[hard_mask]
+            neg_loss = -(p_hard ** gamma_neg) * torch.log(1 - p_hard + eps)
+        else:
+            neg_loss = torch.zeros(0, device=logits.device, dtype=logits.dtype)
+    else:
+        neg_loss = torch.zeros(0, device=logits.device, dtype=logits.dtype)
+
+    if reduction == 'sum':
+        return pos_loss.sum() + neg_loss.sum()
+    count = pos_loss.numel() + neg_loss.numel()
+    if count == 0:
+        return torch.tensor(0.0, device=logits.device, dtype=logits.dtype, requires_grad=True)
+    return (pos_loss.sum() + neg_loss.sum()) / count
