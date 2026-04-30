@@ -78,26 +78,27 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --buffer_batches 10 \
     --train_ratio 1.0 \
     --valid_ratio 0.1 \
-    --seq_max_lens "seq_a:2048,seq_b:2048,seq_c:1024,seq_d:4096" \
+    --seq_max_lens "seq_a:512,seq_b:512,seq_c:512,seq_d:2048" \
     --log_dense \
     --use_time_buckets \
     --eval_every_n_steps 0 \
     `# ====== 模型架构 ======` \
-    --d_model 96 \
+    --d_model 128 \
     --emb_dim 64 \
     --num_queries 2 \
     --num_hyformer_blocks 3 \
     --num_heads 4 \
     --seq_encoder_type longer \
-    --seq_top_k 100 \
+    --seq_top_k 512 \
     --seq_causal \
     --hidden_mult 4 \
     --dropout_rate 0.01 \
     --action_num 1 \
     --rank_mixer_mode full \
+    --per_token_ffn True \
     `# ====== 损失函数 ======` \
     --loss_type focal \
-    --focal_alpha 0.12 \
+    --focal_alpha 0.2 \
     --focal_gamma 2.0 \
     --label_smoothing 0.0 \
     `# ====== 梯度 ======` \
@@ -110,9 +111,9 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --reinit_sparse_after_epoch 1 \
     --reinit_cardinality_threshold 0 \
     `# ====== Embedding 控制 ======` \
-    --emb_skip_threshold 1500000 \
+    --emb_skip_threshold 1000000 \
     --seq_id_threshold 50000 \
-    --hash_size 10000 \
+    --hash_size 100000 \
     `# ====== NS Tokenizer ======` \
     --ns_tokenizer_type rankmixer \
     --user_ns_tokens 5 \

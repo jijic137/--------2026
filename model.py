@@ -344,7 +344,8 @@ class RankMixerBlock(nn.Module):
 
     Performs three steps:
     1. Token Mixing: Parameter-free tensor reshaping.
-    2. Per-token FFN: Shared-parameter feedforward network.
+    2. Per-token FFN: Independent FFN per token position (when per_token_ffn=True)
+       or shared-parameter FFN across all tokens.
     3. Residual connection: Q_boost = Q + Q_e.
 
     Constraint: d_model must be divisible by n_total in 'full' mode.
@@ -356,12 +357,14 @@ class RankMixerBlock(nn.Module):
         n_total: int,  # T = Nq + Nns
         hidden_mult: int = 4,
         dropout: float = 0.0,
-        mode: str = 'full'  # 'full' | 'ffn_only' | 'none'
+        mode: str = 'full',  # 'full' | 'ffn_only' | 'none'
+        per_token_ffn: bool = True,
     ) -> None:
         super().__init__()
         self.T = n_total
         self.D = d_model
         self.mode = mode
+        self.per_token_ffn = per_token_ffn
 
         if mode == 'none':
             # Pure identity mapping, no submodules created
@@ -374,13 +377,21 @@ class RankMixerBlock(nn.Module):
                 )
             self.d_sub = d_model // n_total
 
-        # Per-token FFN (shared parameters) — used by both 'full' and 'ffn_only'
-        self.norm = nn.LayerNorm(d_model)
-        self.fc1 = nn.Linear(d_model, d_model * hidden_mult)
-        self.fc2 = nn.Linear(d_model * hidden_mult, d_model)
         self.dropout = nn.Dropout(dropout)
-        # Post-LN after residual to stabilize stacked block outputs
-        self.post_norm = nn.LayerNorm(d_model)
+
+        if per_token_ffn:
+            # Independent FFN per token position — prevents dominant features
+            # from overwhelming rare signals (RankMixer paper design).
+            self.pre_norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(n_total)])
+            self.fc1s = nn.ModuleList([nn.Linear(d_model, d_model * hidden_mult) for _ in range(n_total)])
+            self.fc2s = nn.ModuleList([nn.Linear(d_model * hidden_mult, d_model) for _ in range(n_total)])
+            self.post_norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(n_total)])
+        else:
+            # Shared-parameter FFN (legacy / baseline)
+            self.norm = nn.LayerNorm(d_model)
+            self.fc1 = nn.Linear(d_model, d_model * hidden_mult)
+            self.fc2 = nn.Linear(d_model * hidden_mult, d_model)
+            self.post_norm = nn.LayerNorm(d_model)
 
     def token_mixing(self, Q: torch.Tensor) -> torch.Tensor:
         """Performs parameter-free token mixing via reshape and transpose.
@@ -426,16 +437,37 @@ class RankMixerBlock(nn.Module):
         else:  # 'ffn_only'
             Q_hat = Q
 
-        # Per-token FFN
-        x = self.norm(Q_hat)
-        x = self.fc1(x)
-        x = F.gelu(x)
-        x = self.dropout(x)
-        Q_e = self.fc2(x)
+        # Per-token or shared FFN
+        if self.per_token_ffn:
+            # Each token position gets its own FFN parameters
+            tokens = Q_hat.split(1, dim=1)  # T × (B, 1, D)
+            outputs = []
+            for t in range(self.T):
+                x = self.pre_norms[t](tokens[t])
+                x = self.fc1s[t](x)
+                x = F.gelu(x)
+                x = self.dropout(x)
+                x = self.fc2s[t](x)
+                outputs.append(x)
+            Q_e = torch.cat(outputs, dim=1)  # (B, T, D)
+        else:
+            x = self.norm(Q_hat)
+            x = self.fc1(x)
+            x = F.gelu(x)
+            x = self.dropout(x)
+            Q_e = self.fc2(x)
 
         # Residual from original Q
         Q_boost = Q + Q_e
-        Q_boost = self.post_norm(Q_boost)
+
+        if self.per_token_ffn:
+            # Per-token post-LN
+            tokens = Q_boost.split(1, dim=1)
+            outputs = [self.post_norms[t](tokens[t]) for t in range(self.T)]
+            Q_boost = torch.cat(outputs, dim=1)
+        else:
+            Q_boost = self.post_norm(Q_boost)
+
         return Q_boost
 
 
@@ -894,7 +926,8 @@ class MultiSeqHyFormerBlock(nn.Module):
         dropout: float = 0.0,
         top_k: int = 50,
         causal: bool = False,
-        rank_mixer_mode: str = 'full'
+        rank_mixer_mode: str = 'full',
+        per_token_ffn: bool = True,
     ) -> None:
         super().__init__()
         self.num_sequences = num_sequences
@@ -933,7 +966,8 @@ class MultiSeqHyFormerBlock(nn.Module):
             n_total=n_total,
             hidden_mult=hidden_mult,
             dropout=dropout,
-            mode=rank_mixer_mode
+            mode=rank_mixer_mode,
+            per_token_ffn=per_token_ffn,
         )
 
     def forward(
@@ -1275,6 +1309,7 @@ class PCVRHyFormer(nn.Module):
         action_num: int = 1,
         num_time_buckets: int = 65,
         rank_mixer_mode: str = 'full',
+        per_token_ffn: bool = True,
         use_rope: bool = False,
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
@@ -1295,6 +1330,7 @@ class PCVRHyFormer(nn.Module):
         self.num_sequences = len(self.seq_domains)
         self.num_time_buckets = num_time_buckets
         self.rank_mixer_mode = rank_mixer_mode
+        self.per_token_ffn = per_token_ffn
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
@@ -1467,6 +1503,7 @@ class PCVRHyFormer(nn.Module):
                 top_k=seq_top_k,
                 causal=seq_causal,
                 rank_mixer_mode=rank_mixer_mode,
+                per_token_ffn=per_token_ffn,
             )
             for _ in range(num_hyformer_blocks)
         ])
